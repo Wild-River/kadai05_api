@@ -482,6 +482,26 @@ body {
   min-width: 0; /* テキストがはみ出さないように */
 }
 
+/* ゲスト向けの案内 */
+.login-hint {
+  margin-top: 16px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.login-hint-btn {
+  padding: 8px 12px;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
 /* ダウンロードボタン */
 .download-btn {
   flex-shrink: 0;
@@ -667,6 +687,13 @@ body {
   box-shadow:
     inset 2px 2px 5px var(--shadow-dark),
     inset -2px -2px 5px var(--shadow-light);
+}
+
+/* 曲の生成中はログインできない */
+.auth-btn:disabled,
+.login-hint-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* ログアウトボタンだけ、控えめな色に */

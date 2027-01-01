@@ -1,6 +1,7 @@
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const { initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
 const { getStorage } = require("firebase-admin/storage");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const crypto = require("crypto");
@@ -192,6 +193,15 @@ async function saveImageToStorage(base64, mediaType, uid) {
 }
 
 /**
+ * 検証済みのトークンが、Googleでログインした人のものかを調べる。
+ * @param {object} token - 検証済みのIDトークンの中身
+ * @returns {boolean} Googleでログインしていれば true、ゲストなら false
+ */
+function isGoogleUser(token) {
+    return Boolean(token?.firebase?.identities?.["google.com"]);
+}
+
+/**
  * 保存している曲が上限に達していないか確認する。達していればエラーにする。
  * 古い曲を勝手に消すことはせず、ユーザーに削除してもらう。
  * @param {string} uid - ユーザーID
@@ -269,7 +279,7 @@ exports.composeBgmFromPhoto = onCall(
 
         // 画面から送られる値は書き換えられるため、ログインの種類は検証済みのトークンで判定する。
         // ゲスト（匿名ログイン）のトークンには google.com の情報が入らない
-        const isMember = Boolean(request.auth.token?.firebase?.identities?.["google.com"]);
+        const isMember = isGoogleUser(request.auth.token);
         const maxLength = isMember ? MEMBER_MAX_LENGTH_MS : GUEST_MAX_LENGTH_MS;
 
         // lengthMsを下限〜上限の範囲に収める（未指定・異常値はゲストの長さにフォールバック）
@@ -374,5 +384,54 @@ exports.deleteMusic = onCall(
         await ref.delete();
 
         return { id };
+    }
+);
+
+/**
+ * ゲストのときに作った曲を、ログインしたGoogleアカウントへ引き継ぐCallable関数。
+ * 登録済みのGoogleアカウントに入り直すとユーザーIDが変わるため、曲の持ち主を書き換える。
+ * フロントから { guestToken } を受け取る。これは切り替える前のゲストのIDトークンで、
+ * 本人の曲であることの証明に使う（ユーザーIDだけを受け取ると、他人の曲を奪えてしまう）。
+ * 引き継ぐと保存できる曲数を超える場合も、曲は消さずにすべて引き継ぐ。
+ * @returns {Promise<{count: number}>} 引き継いだ曲数
+ * @throws {HttpsError} Googleでログインしていない場合、ゲストのトークンが正しくない場合
+ */
+exports.claimGuestSongs = onCall(
+    { region: "asia-northeast1" },
+    async (request) => {
+        const uid = request.auth?.uid;
+        if (!uid || !isGoogleUser(request.auth.token)) {
+            throw new HttpsError("unauthenticated", "Googleでログインしてください。");
+        }
+
+        const { guestToken } = request.data || {};
+        if (typeof guestToken !== "string" || !guestToken) {
+            throw new HttpsError("invalid-argument", "ゲストの情報が必要です。");
+        }
+
+        let guest;
+        try {
+            guest = await getAuth().verifyIdToken(guestToken);
+        } catch (e) {
+            console.error("ゲストのトークンを確認できません:", e);
+            throw new HttpsError("permission-denied", "ゲストの情報を確認できませんでした。");
+        }
+        // 引き継げるのはゲストの曲だけ（別のGoogleアカウントの曲は移さない）
+        if (guest.firebase?.sign_in_provider !== "anonymous" || isGoogleUser(guest)) {
+            throw new HttpsError("permission-denied", "ゲストの情報を確認できませんでした。");
+        }
+
+        // 一度に書き換えられる数に上限があるため、500曲ずつ移す
+        const guestSongs = db.collection("generated_music").where("uid", "==", guest.uid).limit(500);
+        let count = 0;
+        for (;;) {
+            const snap = await guestSongs.get();
+            if (snap.empty) return { count };
+
+            const batch = db.batch();
+            snap.docs.forEach((doc) => batch.update(doc.ref, { uid }));
+            await batch.commit();
+            count += snap.size;
+        }
     }
 );

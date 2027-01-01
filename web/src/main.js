@@ -7,9 +7,8 @@ import {
   onAuthStateChanged,
   GoogleAuthProvider,
   linkWithPopup,
-  signInWithPopup,
+  signInWithCredential,
   linkWithRedirect,
-  signInWithRedirect,
   getRedirectResult,
   signOut,
 } from "firebase/auth";
@@ -17,6 +16,7 @@ import {
 // 既定の70秒では長い曲の生成が間に合わないことがあるため、関数側の timeoutSeconds: 300 に合わせる
 const composeBgm = httpsCallable(functions, "composeBgmFromPhoto", { timeout: 300000 });
 const deleteMusicById = httpsCallable(functions, "deleteMusic");
+const claimGuestSongs = httpsCallable(functions, "claimGuestSongs");
 
 // Viteの開発サーバーかどうか（trueなら開発、falseなら本番）
 const isDev = import.meta.env.DEV;
@@ -25,6 +25,8 @@ const isDev = import.meta.env.DEV;
 const btnLogin = document.getElementById("btn-login");
 const userLabel = document.getElementById("user-label");
 const btnLogout = document.getElementById("btn-logout");
+const loginHint = document.getElementById("login-hint");
+const btnLoginHint = document.getElementById("btn-login-hint");
 const fileInput = document.getElementById("photo-input");
 const photoFrame = document.getElementById("photo-frame");
 const photoPreview = document.getElementById("photo-preview");
@@ -52,10 +54,8 @@ let currentUid = null;
 // リダイレクトから戻ってきたときの結果を処理
 getRedirectResult(auth).catch((err) => {
   if (err.code === "auth/credential-already-in-use") {
-    // 既に使われているアカウントなら、通常ログインで入り直す
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: "select_account" });
-    signInWithRedirect(auth, provider);
+    // 既に使われているアカウントなら、そのアカウントでログインし直す
+    switchToExistingAccount(err);
   } else {
     console.error("リダイレクト認証エラー:", err);
   }
@@ -66,18 +66,7 @@ onAuthStateChanged(auth, (user) => {
     // ログイン済み（匿名 or 正式）
     currentUid = user.uid;
     showGeneratedMusic();   // ログインできてから一覧を取得
-    // ログイン状態を表示に反映
-    if (user.isAnonymous) {
-      userLabel.textContent = "ゲストとして利用中";
-      btnLogin.style.display = "inline-block";   // 登録ボタンを見せる
-      btnLogout.style.display = "none";
-    } else {
-      const googleData = user.providerData.find(p => p.providerId === "google.com");
-      const name = user.displayName || (googleData && googleData.displayName);
-      userLabel.textContent = name ? `${name} さん` : "ログイン中";
-      btnLogin.style.display = "none";           // 登録済みなら隠す
-      btnLogout.style.display = "inline-block";
-    }
+    updateAuthView(user);
   } else {
     // 未ログインなら匿名ログインする
     signInAnonymously(auth).catch((err) => {
@@ -85,6 +74,29 @@ onAuthStateChanged(auth, (user) => {
     });
   }
 });
+
+/**
+ * ログイン状態（ゲスト or Google）を画面に反映する。
+ * @param {import("firebase/auth").User} user - ログイン中のユーザー
+ * @returns {void}
+ */
+function updateAuthView(user) {
+  loginHint.hidden = !user.isAnonymous;        // 1分の曲の案内はゲストだけに出す
+  if (user.isAnonymous) {
+    userLabel.textContent = "ゲストとして利用中";
+    btnLogin.style.display = "inline-block";   // 登録ボタンを見せる
+    btnLogout.style.display = "none";
+  } else {
+    const googleData = user.providerData.find(p => p.providerId === "google.com");
+    const name = user.displayName || (googleData && googleData.displayName);
+    userLabel.textContent = name ? `${name} さん` : "ログイン中";
+    btnLogin.style.display = "none";           // 登録済みなら隠す
+    btnLogout.style.display = "inline-block";
+  }
+}
+
+// 案内の中のボタンも、右上のログインボタンと同じ動きにする
+btnLoginHint.onclick = () => btnLogin.click();
 
 // ===== Googleアカウントへ登録（昇格）=====
 btnLogin.onclick = async () => {
@@ -97,6 +109,8 @@ btnLogin.onclick = async () => {
     if (isDev) {
       // 開発環境：ポップアップ
       await linkWithPopup(auth.currentUser, provider);
+      // ゲストからの登録ではIDが変わらず onAuthStateChanged が呼ばれないため、ここで反映する
+      updateAuthView(auth.currentUser);
     } else {
       // 本番環境：リダイレクト
       await linkWithRedirect(auth.currentUser, provider);
@@ -104,23 +118,45 @@ btnLogin.onclick = async () => {
   } catch (err) {
     if (err.code === "auth/credential-already-in-use") {
       // そのGoogleアカウントが既に別データで使われている場合
-      // → 普通にそのアカウントでログインし直す
-      const provider2 = new GoogleAuthProvider();
-      provider2.setCustomParameters({
-        prompt: "select_account",   // こちらにも設定
-      });
-      if (isDev) {
-        await signInWithPopup(auth, provider2);
-      } else {
-        await signInWithRedirect(auth, provider2);
-      }
+      // → そのアカウントでログインし直す
+      await switchToExistingAccount(err);
     } else {
       console.error("登録に失敗:", err);
     }
   }
 };
 
+/**
+ * 登録済みのGoogleアカウントに切り替え、ゲストのときに作った曲を引き継ぐ。
+ * 選んだアカウントの情報はエラーに入っているので、アカウント選択をやり直さずに済む。
+ * @param {import("firebase/auth").AuthError} linkError - 登録時の credential-already-in-use エラー
+ * @returns {Promise<void>}
+ */
+async function switchToExistingAccount(linkError) {
+  let guestToken = null;
+  try {
+    // 切り替えるとゲストには戻れないため、本人の証明を先に受け取っておく
+    const guest = auth.currentUser;
+    if (guest?.isAnonymous) guestToken = await guest.getIdToken();
 
+    await signInWithCredential(auth, GoogleAuthProvider.credentialFromError(linkError));
+  } catch (err) {
+    console.error("ログインに失敗:", err);
+    showToast("ログインできませんでした。もう一度お試しください");
+    return;
+  }
+  if (!guestToken) return;
+
+  try {
+    const { data } = await claimGuestSongs({ guestToken });
+    if (data.count === 0) return;
+    showToast(`ゲストで作った${data.count}曲を引き継ぎました`);
+    await showGeneratedMusic();
+  } catch (err) {
+    console.error("曲の引き継ぎに失敗:", err);
+    showToast("ログインしましたが、ゲストの曲を引き継げませんでした");
+  }
+}
 
 // ===== ログアウト =====
 btnLogout.onclick = async () => {
@@ -144,6 +180,16 @@ function setControlsEnabled(enabled) {
   btnForward.disabled = !enabled;
 }
 setControlsEnabled(false);   // 最初は押せない
+
+/**
+ * ログインボタン（右上と案内の中）の有効/無効をまとめて切り替える。
+ * @param {boolean} enabled - true で有効、false で無効
+ * @returns {void}
+ */
+function setLoginEnabled(enabled) {
+  btnLogin.disabled = !enabled;
+  btnLoginHint.disabled = !enabled;
+}
 
 // ===== 写真を選ぶ =====
 photoFrame.onclick = () => fileInput.click();
@@ -171,6 +217,7 @@ fileInput.onchange = () => {
 async function generateBgm(file) {
   photoFrame.disabled = true;
   setControlsEnabled(false); // 生成中は無効
+  setLoginEnabled(false);    // 生成中に切り替えると、できた曲を引き継げないため
   photoInner.classList.add("generating");   // 水アニメ開始
 
   // 満ちきったタイミングで filled を付ける（気泡が出る）
@@ -220,6 +267,7 @@ async function generateBgm(file) {
   } finally {
     clearTimeout(fillTimer);
     photoFrame.disabled = false;
+    setLoginEnabled(true);
     photoInner.classList.remove("generating");   // 水アニメ終了
     photoInner.classList.remove("filled");
     photoPreview.style.display = "block";          // 写真をはっきり表示
