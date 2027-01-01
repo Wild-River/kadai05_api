@@ -16,6 +16,7 @@ import {
 
 // 既定の70秒では長い曲の生成が間に合わないことがあるため、関数側の timeoutSeconds: 300 に合わせる
 const composeBgm = httpsCallable(functions, "composeBgmFromPhoto", { timeout: 300000 });
+const deleteMusicById = httpsCallable(functions, "deleteMusic");
 
 // Viteの開発サーバーかどうか（trueなら開発、falseなら本番）
 const isDev = import.meta.env.DEV;
@@ -379,6 +380,52 @@ async function downloadMusic(url, title, button) {
 }
 
 /**
+ * 確認してから曲を削除し、一覧を更新する。
+ * 削除した曲を再生中だった場合は、プレイヤーを最初の状態に戻す。
+ * @param {string} id - 曲のID
+ * @param {{title: string, audioUrl: string}} data - 曲のデータ
+ * @param {HTMLButtonElement} button - 押されたボタン
+ * @returns {Promise<void>}
+ */
+async function deleteMusic(id, data, button) {
+  if (!confirm(`「${data.title}」を削除しますか？\n削除すると元に戻せません。`)) return;
+
+  button.disabled = true;
+  try {
+    await deleteMusicById({ id });
+  } catch (err) {
+    console.error(err);
+    button.disabled = false;
+    showToast("削除できませんでした。もう一度お試しください");
+    return;
+  }
+
+  if (player.getAttribute("src") === data.audioUrl) resetPlayer();
+  showToast("削除しました");
+  await showGeneratedMusic();
+}
+
+/**
+ * プレイヤーと写真の表示を、曲を選ぶ前の状態に戻す。
+ * @returns {void}
+ */
+function resetPlayer() {
+  player.pause();
+  player.removeAttribute("src");
+  player.load();
+  setControlsEnabled(false);
+  btnPlay.classList.remove("playing");
+  seekFill.style.width = "0%";
+  timeCurrent.textContent = "0:00";
+  timeTotal.textContent = "0:00";
+  trackTitle.textContent = "- - -";
+  trackComment.textContent = "写真を選んで音楽を生成しよう";
+  photoPreview.removeAttribute("src");
+  photoPreview.style.display = "none";
+  photoPlaceholder.style.display = "";
+}
+
+/**
  * 曲名を、ファイル名に使える文字列に変換する。
  * @param {string} title - 曲名
  * @returns {string} 使えない文字を「_」に置き換えた名前。空なら "music"
@@ -440,8 +487,8 @@ async function showGeneratedMusic() {
     item.innerHTML = /*html*/`
         <img class="music-cover" src="${data.coverUrl || ''}" alt="">
         <div class="music-info">
-          <h3>${data.title}</h3>
-          <p>${data.reading}</p>
+          <h3 class="music-title">${data.title}</h3>
+          <p class="music-reading">${data.reading}</p>
         </div>
         <button class="download-btn">
           <svg viewBox="0 0 24 24" class="icon-download">
@@ -451,6 +498,11 @@ async function showGeneratedMusic() {
             <path d="M12 4a8 8 0 1 1-8 8" />
           </svg>
         </button>
+        <button class="delete-btn">
+          <svg viewBox="0 0 24 24">
+            <path d="M5 7h14 M10 7V4h4v3 M7 7l1 13h8l1-13 M10 11v5 M14 11v5" />
+          </svg>
+        </button>
     `;
 
     const btnDownload = item.querySelector(".download-btn");
@@ -458,6 +510,13 @@ async function showGeneratedMusic() {
     btnDownload.addEventListener("click", (e) => {
       e.stopPropagation();   // カードのクリック（再生）まで伝えない
       downloadMusic(data.audioUrl, data.title, btnDownload);
+    });
+
+    const btnDelete = item.querySelector(".delete-btn");
+    btnDelete.setAttribute("aria-label", `「${data.title}」を削除`);
+    btnDelete.addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteMusic(doc.id, data, btnDelete);
     });
 
     item.addEventListener("click", () => {

@@ -16,6 +16,10 @@ const ELEVENLABS_API_KEY = defineSecret("ELEVENLABS_API_KEY");
 // 1人が1日（日本時間）に生成できる回数
 const DAILY_LIMIT = 5;
 
+// 1人が保存しておける曲数
+const GUEST_MAX_SONGS = 10;
+const MEMBER_MAX_SONGS = 50;
+
 // 曲の長さ（ミリ秒）。Googleでログインした人だけ1分まで作れる
 const MIN_LENGTH_MS = 10000;
 const GUEST_MAX_LENGTH_MS = 20000;
@@ -33,15 +37,18 @@ const MEMBER_MAX_LENGTH_MS = 60000;
  */
 async function generateMusicPrompt(base64, mediaType, apiKey) {
     const instruction =
-        "You are a music director who translates the atmosphere of a photograph " +
+        "You are a music director who translates the atmosphere of an image " +
         "into a prompt for a text-to-music AI (ElevenLabs Music). " +
+        "The image can be anything: a landscape, a pet, a person, an illustration, or a screenshot of a website. " +
         "Respond with ONLY a JSON object, no markdown, no preamble. Keys: " +
         '"title" (a short, evocative song title that fits the mood — Japanese or English, whichever suits the photo better. If Japanese, max 10 characters; if English, max 20 characters), ' +
         '"reading" (a short Japanese sentence describing the mood, for the user to read), ' +
         '"prompt" (an English comma-separated music prompt: genre, instruments, tempo in BPM, ' +
-        "key/chord feel, and mood — suitable for ElevenLabs Music, under 600 characters), " +
+        "key/chord feel, and mood — suitable for ElevenLabs Music, under 600 characters. " +
+        "Never include names of real people, artists, bands, songs, albums or labels, or any lyrics, even if they appear in the image), " +
         '"instrumental" (boolean: true if the scene calls for instrumental-only). ' +
-        "Base every choice on concrete visual evidence: color, time of day, light, subject, emotion.";
+        "Base every choice on concrete visual evidence: color, light, composition, subject, emotion, " +
+        "and, where relevant, time of day or the tone of the design and text.";
 
     const res = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
@@ -185,6 +192,27 @@ async function saveImageToStorage(base64, mediaType, uid) {
 }
 
 /**
+ * 保存している曲が上限に達していないか確認する。達していればエラーにする。
+ * 古い曲を勝手に消すことはせず、ユーザーに削除してもらう。
+ * @param {string} uid - ユーザーID
+ * @param {boolean} isMember - Googleでログインしているか
+ * @returns {Promise<void>}
+ * @throws {HttpsError} 保存できる曲数の上限に達している場合
+ */
+async function checkSongLimit(uid, isMember) {
+    const maxSongs = isMember ? MEMBER_MAX_SONGS : GUEST_MAX_SONGS;
+    const snap = await db.collection("generated_music").where("uid", "==", uid).count().get();
+    if (snap.data().count < maxSongs) return;
+
+    throw new HttpsError(
+        "resource-exhausted",
+        isMember
+            ? `保存できるのは${maxSongs}曲までです。不要な曲を削除してからお試しください。`
+            : `ゲストが保存できるのは${maxSongs}曲までです。不要な曲を削除するか、ログインしてください。`
+    );
+}
+
+/**
  * 今日の生成回数を1回分使う。上限に達していればエラーにする。
  * 同時に呼ばれても上限を超えないよう、確認と加算を1つのトランザクションで行う。
  * 回数は usage/{uid}/days/{YYYY-MM-DD} に保存する（クライアントからは読み書きできない）。
@@ -217,7 +245,7 @@ async function consumeDailyQuota(uid) {
  * 写真 → Claude（プロンプト生成）→ ElevenLabs（音楽生成）→ Storage（保存）
  * の順に処理して、曲名・コメント・再生URLなどを返す。
  * @returns {Promise<object>} title, reading, prompt, instrumental, audioUrl, storagePath, songId を含むオブジェクト
- * @throws {HttpsError} 未ログインの場合、画像データが無い場合、1日の上限に達した場合、または各API処理で失敗した場合
+ * @throws {HttpsError} 未ログインの場合、画像データが無い場合、保存できる曲数・1日の上限に達した場合、または各API処理で失敗した場合
  */
 exports.composeBgmFromPhoto = onCall(
     {
@@ -247,7 +275,8 @@ exports.composeBgmFromPhoto = onCall(
         // lengthMsを下限〜上限の範囲に収める（未指定・異常値はゲストの長さにフォールバック）
         const safeLength = Math.min(Math.max(Number(lengthMs) || GUEST_MAX_LENGTH_MS, MIN_LENGTH_MS), maxLength);
 
-        // 有料のAPIを呼ぶ前に、今日の回数を1回分使う
+        // 有料のAPIを呼ぶ前に、保存できる曲数を確認し、今日の回数を1回分使う
+        await checkSongLimit(uid, isMember);
         const usageRef = await consumeDailyQuota(uid);
 
         let meta, buffer, songId;
@@ -308,3 +337,42 @@ exports.composeBgmFromPhoto = onCall(
     }
 );
 
+/**
+ * 自分の曲を1つ削除するCallable関数。
+ * 音声・ジャケット画像（Storage）と、一覧のデータ（Firestore）をまとめて消す。
+ * フロントから { id } を受け取る。1日の生成回数は戻さない。
+ * @returns {Promise<{id: string}>} 削除した曲のID
+ * @throws {HttpsError} 未ログインの場合、IDが無い場合、曲が無い・他人の曲の場合
+ */
+exports.deleteMusic = onCall(
+    { region: "asia-northeast1" },
+    async (request) => {
+        const uid = request.auth?.uid;
+        if (!uid) {
+            throw new HttpsError("unauthenticated", "ログインを確認できませんでした。少し待ってからもう一度お試しください。");
+        }
+
+        const { id } = request.data || {};
+        if (typeof id !== "string" || !id || id.includes("/")) {
+            throw new HttpsError("invalid-argument", "曲のIDが必要です。");
+        }
+
+        const ref = db.collection("generated_music").doc(id);
+        const snap = await ref.get();
+        // 他人の曲かどうかを知られないよう、存在しない場合と同じエラーにする
+        if (!snap.exists || snap.data().uid !== uid) {
+            throw new HttpsError("not-found", "曲が見つかりませんでした。");
+        }
+
+        // ファイルを先に消す。途中で失敗しても一覧に残るので、もう一度削除できる
+        const { storagePath, coverPath } = snap.data();
+        await Promise.all(
+            [storagePath, coverPath]
+                .filter(Boolean)
+                .map((path) => bucket.file(path).delete({ ignoreNotFound: true }))
+        );
+        await ref.delete();
+
+        return { id };
+    }
+);
