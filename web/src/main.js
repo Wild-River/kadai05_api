@@ -43,6 +43,7 @@ const timeCurrent = document.getElementById("time-current");
 const timeTotal = document.getElementById("time-total");
 
 const generateMusic = document.getElementById("generated-music");
+const toast = document.getElementById("toast");
 
 // ===== 匿名ログイン =====
 let currentUid = null;
@@ -341,6 +342,65 @@ function downscaleToBase64(file, max, quality) {
 }
 
 /**
+ * 曲をmp3ファイルとして端末に保存する。
+ * 曲は別ドメイン（Firebase Storage）にあり、リンクの download 属性が効かないため、
+ * 一度データを取得してから保存する。
+ * @param {string} url - 音声のURL
+ * @param {string} title - 曲名（ファイル名に使う）
+ * @param {HTMLButtonElement} button - 押されたボタン（保存中の表示に使う）
+ * @returns {Promise<void>}
+ */
+async function downloadMusic(url, title, button) {
+  button.disabled = true;
+  button.classList.add("saving");
+  try {
+    // 再生時のキャッシュを使うと読み込みを拒否されることがあるため、取得し直す
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) throw new Error(`ダウンロード失敗: ${res.status}`);
+    const blobUrl = URL.createObjectURL(await res.blob());
+
+    const link = document.createElement("a");
+    link.href = blobUrl;
+    link.download = `${toFileName(title)}.mp3`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    // 保存が始まる前に消さないよう、少し待ってから解放する
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+
+    showToast("ダウンロードしました");
+  } catch (err) {
+    console.error(err);
+    showToast("ダウンロードできませんでした。もう一度お試しください");
+  } finally {
+    button.disabled = false;
+    button.classList.remove("saving");
+  }
+}
+
+/**
+ * 曲名を、ファイル名に使える文字列に変換する。
+ * @param {string} title - 曲名
+ * @returns {string} 使えない文字を「_」に置き換えた名前。空なら "music"
+ */
+function toFileName(title) {
+  return (title || "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim() || "music";
+}
+
+let toastTimer;
+/**
+ * 画面の下に短いメッセージを出し、数秒後に消す。
+ * @param {string} message - 表示する文章
+ * @returns {void}
+ */
+function showToast(message) {
+  toast.textContent = message;
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 3000);
+}
+
+/**
  * Firestoreから生成済みの音楽を新しい順に取得し、一覧として表示する。
  * 各カードをクリックすると、その曲を再生する。
  * @returns {Promise<void>}
@@ -383,7 +443,22 @@ async function showGeneratedMusic() {
           <h3>${data.title}</h3>
           <p>${data.reading}</p>
         </div>
+        <button class="download-btn">
+          <svg viewBox="0 0 24 24" class="icon-download">
+            <path d="M12 4v11 M7 11l5 5 5-5 M5 20h14" />
+          </svg>
+          <svg viewBox="0 0 24 24" class="icon-saving">
+            <path d="M12 4a8 8 0 1 1-8 8" />
+          </svg>
+        </button>
     `;
+
+    const btnDownload = item.querySelector(".download-btn");
+    btnDownload.setAttribute("aria-label", `「${data.title}」をダウンロード`);
+    btnDownload.addEventListener("click", (e) => {
+      e.stopPropagation();   // カードのクリック（再生）まで伝えない
+      downloadMusic(data.audioUrl, data.title, btnDownload);
+    });
 
     item.addEventListener("click", () => {
       player.src = data.audioUrl;
@@ -394,6 +469,7 @@ async function showGeneratedMusic() {
         photoPreview.style.display = "block";
         photoPlaceholder.style.display = "none";
       }
+      setControlsEnabled(true);   // ページを開き直したあとでも操作できるようにする
       player.play();
     })
 
