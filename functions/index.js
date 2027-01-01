@@ -13,6 +13,14 @@ const bucket = getStorage().bucket(); //Storage
 const ANTHROPIC_API_KEY = defineSecret("ANTHROPIC_API_KEY");
 const ELEVENLABS_API_KEY = defineSecret("ELEVENLABS_API_KEY");
 
+// 1人が1日（日本時間）に生成できる回数
+const DAILY_LIMIT = 5;
+
+// 曲の長さ（ミリ秒）。Googleでログインした人だけ1分まで作れる
+const MIN_LENGTH_MS = 10000;
+const GUEST_MAX_LENGTH_MS = 20000;
+const MEMBER_MAX_LENGTH_MS = 60000;
+
 /**
  * Claude（vision）に写真を渡し、写真の雰囲気に合った音楽生成用の情報を作る。
  * 曲名・雰囲気の説明・ElevenLabs用プロンプト・インスト判定をJSONで受け取る。
@@ -177,12 +185,39 @@ async function saveImageToStorage(base64, mediaType, uid) {
 }
 
 /**
+ * 今日の生成回数を1回分使う。上限に達していればエラーにする。
+ * 同時に呼ばれても上限を超えないよう、確認と加算を1つのトランザクションで行う。
+ * 回数は usage/{uid}/days/{YYYY-MM-DD} に保存する（クライアントからは読み書きできない）。
+ * @param {string} uid - ユーザーID
+ * @returns {Promise<FirebaseFirestore.DocumentReference>} 加算したドキュメント（回数を戻すときに使う）
+ * @throws {HttpsError} 今日の上限に達している場合
+ */
+async function consumeDailyQuota(uid) {
+    // sv-SE は YYYY-MM-DD 形式になる
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Tokyo" });
+    const ref = db.doc(`usage/${uid}/days/${today}`);
+
+    await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const count = snap.exists ? snap.data().count : 0;
+        if (count >= DAILY_LIMIT) {
+            throw new HttpsError(
+                "resource-exhausted",
+                `1日に作れるのは${DAILY_LIMIT}曲までです。明日またお試しください。`
+            );
+        }
+        tx.set(ref, { count: count + 1, updatedAt: FieldValue.serverTimestamp() });
+    });
+    return ref;
+}
+
+/**
  * 写真からBGMを生成するメインのCallable関数。
  * フロントから { imageBase64, mediaType, lengthMs } を受け取り、
  * 写真 → Claude（プロンプト生成）→ ElevenLabs（音楽生成）→ Storage（保存）
  * の順に処理して、曲名・コメント・再生URLなどを返す。
  * @returns {Promise<object>} title, reading, prompt, instrumental, audioUrl, storagePath, songId を含むオブジェクト
- * @throws {HttpsError} 画像データが無い場合、または各API処理で失敗した場合
+ * @throws {HttpsError} 未ログインの場合、画像データが無い場合、1日の上限に達した場合、または各API処理で失敗した場合
  */
 exports.composeBgmFromPhoto = onCall(
     {
@@ -192,28 +227,47 @@ exports.composeBgmFromPhoto = onCall(
         memory: "512MiB",
     },
     async (request) => {
+        // ログインしていない呼び出しは拒否する（匿名ログインは可）
+        const uid = request.auth?.uid;
+        if (!uid) {
+            throw new HttpsError("unauthenticated", "ログインを確認できませんでした。少し待ってからもう一度お試しください。");
+        }
+
         const { imageBase64, mediaType, lengthMs } = request.data || {};
 
         if (!imageBase64 || !mediaType) {
             throw new HttpsError("invalid-argument", "画像データが必要です。");
         }
 
-        // lengthMsを10000〜30000msの範囲に収める（未指定・異常値は20000にフォールバック）。
-        // Math.max で下限10秒を保証し、Math.min で上限30秒を保証する。
-        const safeLength = Math.min(Math.max(Number(lengthMs) || 20000, 10000), 30000);
+        // 画面から送られる値は書き換えられるため、ログインの種類は検証済みのトークンで判定する。
+        // ゲスト（匿名ログイン）のトークンには google.com の情報が入らない
+        const isMember = Boolean(request.auth.token?.firebase?.identities?.["google.com"]);
+        const maxLength = isMember ? MEMBER_MAX_LENGTH_MS : GUEST_MAX_LENGTH_MS;
 
-        const uid = request.auth?.uid || null;
+        // lengthMsを下限〜上限の範囲に収める（未指定・異常値はゲストの長さにフォールバック）
+        const safeLength = Math.min(Math.max(Number(lengthMs) || GUEST_MAX_LENGTH_MS, MIN_LENGTH_MS), maxLength);
 
-        // ① プロンプト生成
-        const meta = await generateMusicPrompt(imageBase64, mediaType, ANTHROPIC_API_KEY.value());
+        // 有料のAPIを呼ぶ前に、今日の回数を1回分使う
+        const usageRef = await consumeDailyQuota(uid);
 
-        // ② 音楽生成
-        const { buffer, songId } = await generateMusic(
-            meta.prompt,
-            meta.instrumental,
-            safeLength,
-            ELEVENLABS_API_KEY.value()
-        );
+        let meta, buffer, songId;
+        try {
+            // ① プロンプト生成
+            meta = await generateMusicPrompt(imageBase64, mediaType, ANTHROPIC_API_KEY.value());
+
+            // ② 音楽生成
+            ({ buffer, songId } = await generateMusic(
+                meta.prompt,
+                meta.instrumental,
+                safeLength,
+                ELEVENLABS_API_KEY.value()
+            ));
+        } catch (err) {
+            // 曲ができなかったときは、使った1回分を戻す
+            await usageRef.update({ count: FieldValue.increment(-1) })
+                .catch((e) => console.error("生成回数を戻せませんでした:", e));
+            throw err;
+        }
 
         // ③ 保存
         const { url, path } = await saveToStorage(buffer, uid);

@@ -14,7 +14,8 @@ import {
   signOut,
 } from "firebase/auth";
 
-const composeBgm = httpsCallable(functions, "composeBgmFromPhoto");
+// 既定の70秒では長い曲の生成が間に合わないことがあるため、関数側の timeoutSeconds: 300 に合わせる
+const composeBgm = httpsCallable(functions, "composeBgmFromPhoto", { timeout: 300000 });
 
 // Viteの開発サーバーかどうか（trueなら開発、falseなら本番）
 const isDev = import.meta.env.DEV;
@@ -187,7 +188,16 @@ async function generateBgm(file) {
 
     // ===== 本番モード（クレジット消費あり）=====
     const { base64, mediaType } = await downscaleToBase64(file, 1500, 0.85);
-    const res = await composeBgm({ imageBase64: base64, mediaType, lengthMs: 20000 });
+    // 匿名ログインが終わる前に写真を選んだ場合は、ここで済ませる
+    await auth.authStateReady();
+    if (!auth.currentUser) await signInAnonymously(auth);
+
+    // Googleでログインした人は1分、ゲストは20秒（上限はサーバー側でも確認する）
+    const user = auth.currentUser;
+    const isMember = !user.isAnonymous;
+    // ゲストから登録した直後は古いトークンが残ることがあるため、更新してから送る
+    if (isMember) await user.getIdToken(true);
+    const res = await composeBgm({ imageBase64: base64, mediaType, lengthMs: isMember ? 60000 : 20000 });
     const { title, reading, audioUrl } = res.data;
 
     trackTitle.textContent = title || "Untitled";
@@ -198,7 +208,12 @@ async function generateBgm(file) {
   } catch (err) {
     console.error(err);
     trackTitle.textContent = "- - -";
-    trackComment.textContent = "エラーが発生しました。もう一度お試しください";
+    // 上限到達・未ログインは、サーバーからの案内文をそのまま表示する
+    const showServerMessage =
+      err.code === "functions/resource-exhausted" || err.code === "functions/unauthenticated";
+    trackComment.textContent = showServerMessage
+      ? err.message
+      : "エラーが発生しました。もう一度お試しください";
     setControlsEnabled(false);          // 失敗時は無効のまま
   } finally {
     clearTimeout(fillTimer);
