@@ -43,8 +43,9 @@ async function generateMusicPrompt(base64, mediaType, apiKey) {
             "anthropic-version": "2023-06-01",
         },
         body: JSON.stringify({
-            model: "claude-sonnet-4-5",
-            max_tokens: 1000,
+            model: "claude-sonnet-5-6",
+            max_tokens: 16000, // 思考トークンも含む上限。小さいとJSONが途中で切れる
+            output_config: { effort: "low" }, // 思考は無効化できないため、短く抑える
             messages: [
                 {
                     role: "user",
